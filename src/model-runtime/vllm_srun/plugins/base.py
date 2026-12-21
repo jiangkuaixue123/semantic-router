@@ -499,6 +499,7 @@ class ForwardBatch:
     states: list[int] | None = None
     adapter: AdapterGate | None = None
     noncausal: bool = False
+    exact_kernels: bool = False
 
 
 @dataclass

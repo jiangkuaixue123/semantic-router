@@ -73,6 +73,7 @@ class SpanReader:
                     lengths=[length],
                     adapter=AdapterGate(item.route),
                     noncausal=True,
+                    exact_kernels=True,
                 )
             )
             states = output.gathered[0]
