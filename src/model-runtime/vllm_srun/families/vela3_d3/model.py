@@ -372,6 +372,22 @@ class GatedDecisions(Vela3D3Model):
     rows, each row keeping its own adapter's pass, and is never packed.
     """
 
+    def coalesced_token_budget(self, lane: str = "text") -> int | None:
+        """Trust calibrated ``max_num_batched_tokens`` for packed text batches on NPU.
+
+        Short host-launch-bound requests inflate linear ``seconds / tokens`` EMA
+        and would otherwise collapse the token budget back to 2048, splitting
+        single requests into multiple 32-layer forwards even when calibration
+        already bounded ``max_num_batched_tokens`` to <= 0.3 s.
+        """
+        if (
+            lane == "text"
+            and getattr(self.engine_model, "supports_packed", False)
+            and getattr(self.engine_model, "approximate_kernels", False)
+        ):
+            return self.forward_token_budget()
+        return super().coalesced_token_budget(lane)
+
     def run_approximate(self, items: list[Item]) -> list[list[float] | None]:
         """Run merged decision/span batches via packed varlen NPU execution (or compact unified padded)."""
         part = partition(items, self.replay_gated)
