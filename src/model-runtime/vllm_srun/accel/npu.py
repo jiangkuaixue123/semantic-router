@@ -86,6 +86,15 @@ class NPUAccelerator(Accelerator):
         # span heads and exact-only callers), followed by native CANN ACLNN BF16
         # chunk op for consented approximate decision forwards.
         if soc is not None and npu_aclnn.measured(soc):
+            if npu_aclnn.fusion_attention_available():
+                kernels.register(
+                    Kernel(
+                        "sdpa",
+                        npu_aclnn.sdpa_npu,
+                        "torch-npu-fa",
+                        exact=True,
+                    )
+                )
             kernels.register(
                 Kernel(
                     "chunk_gated_delta_rule",

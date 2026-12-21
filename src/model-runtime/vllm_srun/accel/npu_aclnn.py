@@ -23,7 +23,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .kernels import chunk_gated_delta_rule_ref, l2norm
+from .kernels import chunk_gated_delta_rule_ref, l2norm, sdpa_ref
 
 MEASURED = frozenset({"ascend910b2"})
 
@@ -57,6 +57,93 @@ def available() -> bool:
     """Whether this install ships ``torch_npu.npu_chunk_gated_delta_rule``."""
     module = _torch_npu()
     return module is not None and hasattr(module, "npu_chunk_gated_delta_rule")
+
+
+def fusion_attention_available() -> bool:
+    """Whether this install ships ``torch_npu.npu_fusion_attention``."""
+    module = _torch_npu()
+    return module is not None and hasattr(module, "npu_fusion_attention")
+
+
+_FA_MASK_CACHE: list[tuple[torch.Tensor, int, int, torch.Tensor]] = []
+_FA_MASK_CACHE_ENTRIES = 4
+
+
+def _cached_inv_mask(
+    attn_mask: torch.Tensor, batch: int, q_len: int, kv_len: int
+) -> torch.Tensor:
+    """Inverted bool mask (True = masked out) for ``npu_fusion_attention``, cached per forward."""
+    for src, cq, ckv, inv in _FA_MASK_CACHE:
+        if src is attn_mask and cq == q_len and ckv == kv_len:
+            return inv
+    inv = (~attn_mask).expand(batch, 1, q_len, kv_len).contiguous()
+    _FA_MASK_CACHE.insert(0, (attn_mask, q_len, kv_len, inv))
+    del _FA_MASK_CACHE[_FA_MASK_CACHE_ENTRIES:]
+    return inv
+
+
+def sdpa_npu(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: torch.Tensor | None,
+    *,
+    scale: float,
+    is_causal: bool,
+    enable_gqa: bool,
+) -> torch.Tensor:
+    """Exact native ``torch_npu.npu_fusion_attention`` BNSD wrapper with in-kernel GQA."""
+    module = _torch_npu()
+    if (
+        module is not None
+        and hasattr(module, "npu_fusion_attention")
+        and query.device.type == "npu"
+        and query.dtype == torch.bfloat16
+        and key.dtype == torch.bfloat16
+        and value.dtype == torch.bfloat16
+        and not is_causal
+        and query.shape[-1] == key.shape[-1] == value.shape[-1]
+        and (attn_mask is None or attn_mask.dtype == torch.bool)
+    ):
+        q = query if query.is_contiguous() else query.contiguous()
+        k = key if key.is_contiguous() else key.contiguous()
+        v = value if value.is_contiguous() else value.contiguous()
+        inv_mask = (
+            None
+            if attn_mask is None
+            else _cached_inv_mask(attn_mask, q.shape[0], q.shape[2], k.shape[2])
+        )
+        out: torch.Tensor = module.npu_fusion_attention(
+            q,
+            k,
+            v,
+            head_num=q.shape[1],
+            input_layout="BNSD",
+            atten_mask=inv_mask,
+            scale=float(scale),
+            sparse_mode=0,
+        )[0]
+        return out
+    if enable_gqa and attn_mask is not None and query.shape[1] != key.shape[1]:
+        rep = query.shape[1] // key.shape[1]
+        b, h, s, d = key.shape
+        key = key[:, :, None, :, :].expand(b, h, rep, s, d).reshape(b, h * rep, s, d)
+        value = (
+            value[:, :, None, :, :].expand(b, h, rep, s, d).reshape(b, h * rep, s, d)
+        )
+        enable_gqa = False
+    return sdpa_ref(
+        query,
+        key,
+        value,
+        attn_mask,
+        scale=scale,
+        is_causal=is_causal,
+        enable_gqa=enable_gqa,
+    )
+
+
+setattr(sdpa_npu, "supports_masked_gqa", True)
 
 
 def _uniform_seq_lengths(

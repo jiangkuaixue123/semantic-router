@@ -27,6 +27,18 @@ from torch import nn
 from ....plugins.base import AdapterGate, GatedAdapterSpec
 
 
+def _row_selector(
+    indices: list[int], batch: int, device: torch.device
+) -> torch.Tensor | slice | None:
+    """Compact row selector: ``None`` for all rows, ``slice`` for contiguous runs, else index tensor."""
+    count = len(indices)
+    if count == batch:
+        return None
+    if indices[-1] - indices[0] + 1 == count:
+        return slice(indices[0], indices[-1] + 1)
+    return torch.tensor(indices, dtype=torch.long, device=device)
+
+
 class Gate(threading.local):
     """The adapter(s) the current thread's forward runs, and the rows each covers."""
 
@@ -34,7 +46,7 @@ class Gate(threading.local):
     rows: tuple[bool, ...] | None = None
     per_row: tuple[str | None, ...] | None = None
     _mask: torch.Tensor | None = None
-    _groups: tuple[tuple[str, torch.Tensor | None], ...] | None = None
+    _groups: tuple[tuple[str, torch.Tensor | slice | None], ...] | None = None
     _groups_key: tuple[int, torch.device] | None = None
 
     @contextlib.contextmanager
@@ -92,10 +104,11 @@ class Gate(threading.local):
 
     def active_groups(
         self, batch: int, device: torch.device
-    ) -> tuple[tuple[str, torch.Tensor | None], ...]:
-        """Active ``(adapter_name, row_indices_or_None)`` pairs, built once per forward.
+    ) -> tuple[tuple[str, torch.Tensor | slice | None], ...]:
+        """Active ``(adapter_name, selector)`` pairs, built once per forward.
 
-        ``row_indices`` is ``None`` when the single adapter covers every row of the batch.
+        ``selector`` is ``None`` when the single adapter covers every row, a
+        contiguous ``slice`` for contiguous runs, or a 1D index tensor.
         """
         if self.name is None and self.per_row is None:
             return ()
@@ -112,24 +125,10 @@ class Gate(threading.local):
                 if adapter_name is not None:
                     grouped.setdefault(adapter_name, []).append(row)
             if not grouped:
-                groups: tuple[tuple[str, torch.Tensor | None], ...] = ()
-            elif len(grouped) == 1:
-                only_name, only_rows = next(iter(grouped.items()))
-                if len(only_rows) == batch:
-                    groups = ((only_name, None),)
-                else:
-                    groups = (
-                        (
-                            only_name,
-                            torch.tensor(only_rows, dtype=torch.long, device=device),
-                        ),
-                    )
+                groups: tuple[tuple[str, torch.Tensor | slice | None], ...] = ()
             else:
                 groups = tuple(
-                    (
-                        adapter_name,
-                        torch.tensor(indices, dtype=torch.long, device=device),
-                    )
+                    (adapter_name, _row_selector(indices, batch, device))
                     for adapter_name, indices in grouped.items()
                 )
         else:
@@ -144,15 +143,8 @@ class Gate(threading.local):
                 indices = [row for row, active in enumerate(self.rows) if active]
                 if not indices:
                     groups = ()
-                elif len(indices) == batch:
-                    groups = ((self.name, None),)
                 else:
-                    groups = (
-                        (
-                            self.name,
-                            torch.tensor(indices, dtype=torch.long, device=device),
-                        ),
-                    )
+                    groups = ((self.name, _row_selector(indices, batch, device)),)
         self._groups = groups
         self._groups_key = key
         return groups
@@ -191,7 +183,10 @@ class GatedLinear(nn.Module):
                 continue
             a_t, b_scaled_t = prepared
             if idx is None:
-                y = y + ((x.float() @ a_t) @ b_scaled_t).to(y.dtype)
+                y.add_(((x.float() @ a_t) @ b_scaled_t).to(y.dtype))
+            elif isinstance(idx, slice):
+                delta = ((x[idx].float() @ a_t) @ b_scaled_t).to(y.dtype)
+                y[idx].add_(delta)
             else:
                 x_sub = x.index_select(0, idx)
                 delta = ((x_sub.float() @ a_t) @ b_scaled_t).to(y.dtype)

@@ -54,10 +54,20 @@ class ZeroCenteredRMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(dim))
         self.normalize: Callable[[torch.Tensor, float], torch.Tensor] = rms_norm_ref
+        self._w1_key: tuple[int, torch.device] | None = None
+        self._w1_fp32: torch.Tensor | None = None
+
+    def _weight_plus_one(self) -> torch.Tensor:
+        key = (self.weight.data_ptr(), self.weight.device)
+        if self._w1_fp32 is None or self._w1_key != key:
+            with torch.no_grad():
+                self._w1_fp32 = (1.0 + self.weight.float()).contiguous()
+            self._w1_key = key
+        return self._w1_fp32
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         output = self.normalize(x, self.eps)
-        output = output * (1.0 + self.weight.float())
+        output = output * self._weight_plus_one()
         return output.type_as(x)
 
 
@@ -200,14 +210,18 @@ def attention(
     if mask is ALL_KEYS:
         mask = None
     enable_gqa = False
+    sdpa_fn = kernels("sdpa")
     if groups > 1:
-        if mask is None and key.shape[-1] == value.shape[-1] <= SDPA_GQA_MAX_HEAD_DIM:
+        if (
+            (mask is None or getattr(sdpa_fn, "supports_masked_gqa", False))
+            and key.shape[-1] == value.shape[-1] <= SDPA_GQA_MAX_HEAD_DIM
+        ):
             enable_gqa = True
         else:
             key = repeat_kv(key, groups)
             value = repeat_kv(value, groups)
     is_causal = causal and query.shape[2] > 1
-    output: torch.Tensor = kernels("sdpa")(
+    output: torch.Tensor = sdpa_fn(
         query,
         key,
         value,
