@@ -595,13 +595,37 @@ def chunk_gated_delta_rule(
     q_flat = query.reshape(-1, k_heads, k_dim)
     k_flat = key.reshape(-1, key.shape[-2], k_dim)
     if use_qk_l2norm_in_kernel:
-        q_flat = l2norm(q_flat.float(), dim=-1, eps=1e-6).to(torch.bfloat16)
-        k_flat = l2norm(k_flat.float(), dim=-1, eps=1e-6).to(torch.bfloat16)
-    q_flat = q_flat.contiguous()
-    k_flat = k_flat.contiguous()
-    v_flat = value.reshape(-1, v_heads, v_dim).contiguous()
-    g_flat = g.reshape(-1, v_heads).to(torch.float32).contiguous()
-    beta_flat = beta.reshape(-1, v_heads).to(torch.bfloat16).contiguous()
+        if q_flat.shape == k_flat.shape:
+            # Fuse Q and K FP32 L2-norm into a single launch chain; stack copies
+            # strided splits once and unbind yields contiguous [T, H, D] views.
+            qk = torch.stack((q_flat, k_flat), dim=0).float()
+            qk = l2norm(qk, dim=-1, eps=1e-6).to(torch.bfloat16)
+            q_flat, k_flat = qk[0], qk[1]
+        else:
+            q_flat = l2norm(q_flat.float(), dim=-1, eps=1e-6).to(torch.bfloat16)
+            k_flat = l2norm(k_flat.float(), dim=-1, eps=1e-6).to(torch.bfloat16)
+            if not q_flat.is_contiguous():
+                q_flat = q_flat.contiguous()
+            if not k_flat.is_contiguous():
+                k_flat = k_flat.contiguous()
+    else:
+        if not q_flat.is_contiguous():
+            q_flat = q_flat.contiguous()
+        if not k_flat.is_contiguous():
+            k_flat = k_flat.contiguous()
+    v_flat = value.reshape(-1, v_heads, v_dim)
+    if not v_flat.is_contiguous():
+        v_flat = v_flat.contiguous()
+    g_flat = g.reshape(-1, v_heads)
+    if g_flat.dtype != torch.float32:
+        g_flat = g_flat.to(torch.float32)
+    if not g_flat.is_contiguous():
+        g_flat = g_flat.contiguous()
+    beta_flat = beta.reshape(-1, v_heads)
+    if beta_flat.dtype != torch.bfloat16:
+        beta_flat = beta_flat.to(torch.bfloat16)
+    if not beta_flat.is_contiguous():
+        beta_flat = beta_flat.contiguous()
 
     if initial_state is None:
         state_in = _zero_initial_state(num_seqs, v_heads, v_dim, k_dim, query.device)

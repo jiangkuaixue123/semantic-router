@@ -91,6 +91,35 @@ class GatedDeltaNet(nn.Module):
         self.in_proj_a = nn.Linear(hidden, self.num_v_heads, bias=False)
         self._gdn_const_key: tuple[int, int, int, torch.device] | None = None
         self._gdn_consts: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._fused_ba_w: torch.Tensor | None = None
+        self._fused_ba_checked = False
+
+    def project_ba(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project ``(in_proj_b, in_proj_a)`` in one GEMM when both are plain bias-free Linears on NPU."""
+        if not self._fused_ba_checked and hidden_states.device.type == "npu":
+            if (
+                type(self.in_proj_b) is nn.Linear
+                and type(self.in_proj_a) is nn.Linear
+                and self.in_proj_b.bias is None
+                and self.in_proj_a.bias is None
+                and self.in_proj_b.weight.device == self.in_proj_a.weight.device
+                and self.in_proj_b.weight.dtype == self.in_proj_a.weight.dtype
+            ):
+                with torch.no_grad():
+                    fused = torch.cat(
+                        (self.in_proj_b.weight.data, self.in_proj_a.weight.data), dim=0
+                    ).contiguous()
+                    self.in_proj_b.weight.data = fused[: self.num_v_heads]
+                    self.in_proj_a.weight.data = fused[self.num_v_heads :]
+                    self._fused_ba_w = fused
+            self._fused_ba_checked = True
+        if self._fused_ba_w is not None:
+            ba = F.linear(hidden_states, self._fused_ba_w)
+            b, a = ba.split((self.num_v_heads, self.num_v_heads), dim=-1)
+            return b, a
+        return self.in_proj_b(hidden_states), self.in_proj_a(hidden_states)
 
     def _precomputed_consts(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Cached ``(-A_log.float().exp(), dt_bias.float(), conv1d.weight.squeeze(1))``."""
@@ -130,8 +159,7 @@ class GatedDeltaNet(nn.Module):
         z = self.in_proj_z(hidden_states).reshape(
             batch_size, seq_len, -1, self.head_v_dim
         )
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        b, a = self.project_ba(hidden_states)
         neg_a_exp, dt_bias_f, conv_w = self._precomputed_consts()
         mixed_qkv = kernels("causal_conv1d")(
             mixed_qkv,
@@ -192,8 +220,7 @@ class GatedDeltaNet(nn.Module):
         z = self.in_proj_z(hidden_states).reshape(
             batch_size, seq_len, -1, self.head_v_dim
         )
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        b, a = self.project_ba(hidden_states)
         if past is None:
             conv_state = conv_cache(mixed_qkv, self.conv_kernel_size)
             mixed_qkv = kernels("causal_conv1d")(

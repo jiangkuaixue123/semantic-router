@@ -210,8 +210,7 @@ def packed_gated_delta(
     _, length, _ = hidden_states.shape
     window = m.conv_kernel_size
     z = m.in_proj_z(hidden_states).reshape(1, length, -1, m.head_v_dim)
-    b = m.in_proj_b(hidden_states)
-    a = m.in_proj_a(hidden_states)
+    b, a = m.project_ba(hidden_states)
     neg_a_exp, dt_bias_f, conv_w = m._precomputed_consts()
     mixed_in = m.in_proj_qkv(hidden_states)
     conv_fn = kernels("causal_conv1d")
