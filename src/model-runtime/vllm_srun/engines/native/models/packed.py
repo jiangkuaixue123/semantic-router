@@ -59,6 +59,27 @@ class Packed:
         self.last = torch.tensor([end - 1 for end in ends], dtype=torch.long).to(device)
         self.device = device
         self._gaps: dict[int, torch.Tensor] = {}
+        self._boundaries: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
+
+    def boundary_indices(
+        self, window: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Row-start boundary indices ``([rows - 1, window - 1], [(rows - 1) * (window - 1)])`` for packed conv1d."""
+        if window in self._boundaries:
+            return self._boundaries[window]
+        k = window - 1
+        if self.rows <= 1 or k <= 0 or min(self.lengths[1:]) < k:
+            self._boundaries[window] = None
+            return None
+        starts = self._cu_end_list[:-1]
+        b_2d = torch.tensor(
+            [[s + j for j in range(k)] for s in starts],
+            dtype=torch.long,
+            device=self.device,
+        )
+        pair = (b_2d, b_2d.reshape(-1))
+        self._boundaries[window] = pair
+        return pair
 
     def _real(self, window: int) -> torch.Tensor:
         """Where each token sits in the gapped layout: ``window - 1`` zero rows before every row."""
@@ -169,13 +190,42 @@ def packed_gated_delta(
     a = m.in_proj_a(hidden_states)
     neg_a_exp, dt_bias_f, conv_w = m._precomputed_consts()
     mixed_in = m.in_proj_qkv(hidden_states)
-    convolved = kernels("causal_conv1d")(
-        packed.gapped(mixed_in, window).transpose(1, 2),
-        conv_w,
-        m.conv1d.bias,
-        activation=m.activation,
-    )
-    mixed = packed.ungapped(convolved.transpose(1, 2), window)
+    conv_fn = kernels("causal_conv1d")
+    if packed.rows == 1 or window <= 1:
+        convolved = conv_fn(
+            mixed_in.transpose(1, 2),
+            conv_w,
+            m.conv1d.bias,
+            activation=m.activation,
+        )
+        mixed = convolved.transpose(1, 2)
+    elif (b_pair := packed.boundary_indices(window)) is not None:
+        b_2d, b_flat = b_pair
+        convolved = conv_fn(
+            mixed_in.transpose(1, 2),
+            conv_w,
+            m.conv1d.bias,
+            activation=m.activation,
+        )
+        edge_in = mixed_in[0, b_2d].transpose(1, 2).contiguous()
+        edge_out = conv_fn(
+            edge_in,
+            conv_w,
+            m.conv1d.bias,
+            activation=m.activation,
+        )
+        convolved.index_copy_(
+            2, b_flat, edge_out.permute(1, 0, 2).reshape(1, edge_out.shape[1], -1)
+        )
+        mixed = convolved.transpose(1, 2)
+    else:
+        convolved = conv_fn(
+            packed.gapped(mixed_in, window).transpose(1, 2),
+            conv_w,
+            m.conv1d.bias,
+            activation=m.activation,
+        )
+        mixed = packed.ungapped(convolved.transpose(1, 2), window)
     query, key, value = torch.split(mixed, [m.key_dim, m.key_dim, m.value_dim], dim=-1)
     query = query.reshape(1, length, -1, m.head_k_dim)
     key = key.reshape(1, length, -1, m.head_k_dim)
