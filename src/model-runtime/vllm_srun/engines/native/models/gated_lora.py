@@ -49,6 +49,8 @@ class Gate(threading.local):
     _mask: torch.Tensor | None = None
     _groups: tuple[tuple[str, torch.Tensor | slice | None], ...] | None = None
     _groups_key: tuple[int, torch.device] | None = None
+    _cached_x: torch.Tensor | None = None
+    _cached_spans: dict[tuple[int, int], torch.Tensor] | None = None
 
     @contextlib.contextmanager
     def on(self, adapter: AdapterGate | None) -> Iterator[None]:
@@ -60,6 +62,8 @@ class Gate(threading.local):
             self._mask,
             self._groups,
             self._groups_key,
+            self._cached_x,
+            self._cached_spans,
         )
         if adapter is None:
             self.name = None
@@ -88,6 +92,8 @@ class Gate(threading.local):
         self._mask = None
         self._groups = None
         self._groups_key = None
+        self._cached_x = None
+        self._cached_spans = None
         try:
             yield
         finally:
@@ -99,7 +105,22 @@ class Gate(threading.local):
                 self._mask,
                 self._groups,
                 self._groups_key,
+                self._cached_x,
+                self._cached_spans,
             ) = saved
+
+    def float_span_2d(self, x: torch.Tensor, start: int, end: int) -> torch.Tensor:
+        """Cached FP32 2D slice ``x[0, start:end].float()`` shared across sibling Linears on the same ``x``."""
+        if self._cached_x is not x:
+            self._cached_x = x
+            self._cached_spans = {}
+        assert self._cached_spans is not None
+        key = (start, end)
+        cached = self._cached_spans.get(key)
+        if cached is None:
+            cached = x[0, start:end].float()
+            self._cached_spans[key] = cached
+        return cached
 
     def mask(self, batch: int, device: torch.device) -> torch.Tensor | None:
         """The row mask as a device tensor (built once per forward), or None for every row."""
@@ -187,6 +208,17 @@ class GatedLinear(nn.Module):
         y: torch.Tensor = self.base(x)
         spans = self.gate.token_spans
         if spans is not None:
+            if x.ndim == 3 and x.shape[0] == 1:
+                y_2d = y[0]
+                for name, start, end in spans:
+                    prepared = self._prepared.get(name)
+                    if prepared is None:
+                        continue
+                    a_t, b_scaled_t = prepared
+                    x_f = self.gate.float_span_2d(x, start, end)
+                    delta = torch.mm(torch.mm(x_f, a_t), b_scaled_t).to(y.dtype)
+                    y_2d[start:end].add_(delta)
+                return y
             for name, start, end in spans:
                 prepared = self._prepared.get(name)
                 if prepared is None:

@@ -98,9 +98,18 @@ class Renderer:
         cached_prefix = cache.get(prefix_key) if cache is not None else None
         if cached_prefix is None:
             open_parts = opening()
-            prefix_prompt = [*open_parts, f"State:\n{state if state else '(empty)'}\n\n"]
             text_start = sum(len(p) for p in open_parts) + len("State:\n") + start
-            prefix_enc = self.prompts.encode(prefix_prompt)
+            prefix_enc = (
+                cache.get(("prefix_enc", state))
+                if cache is not None and state
+                else None
+            )
+            if prefix_enc is None:
+                prefix_prompt = [
+                    *open_parts,
+                    f"State:\n{state if state else '(empty)'}\n\n",
+                ]
+                prefix_enc = self.prompts.encode(prefix_prompt)
             p_offsets = np.asarray(prefix_enc.offsets, dtype=np.int32).reshape(-1, 2)
             words = words_of(text, p_offsets - text_start)
             cached_prefix = (

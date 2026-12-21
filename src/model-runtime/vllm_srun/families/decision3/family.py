@@ -804,6 +804,18 @@ class Decision3Model(DecisionModel[Item, list[float] | None]):
             state_read, encodings = None, []
         head_ids: list[int] | None = None
         if state_read is not None:
+            plan_cache = getattr(
+                getattr(self, "_plan_cache_tls", None), "cache", None
+            )
+            if (
+                plan_cache is not None
+                and not header
+                and not images
+                and not videos
+                and isinstance(state, str)
+                and state
+            ):
+                plan_cache[("prefix_enc", state)] = state_read
             head_ids = (
                 self._expand(list(state_read.ids), media)
                 if media

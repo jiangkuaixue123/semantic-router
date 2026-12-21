@@ -20,6 +20,7 @@ released runtime does.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
@@ -197,6 +198,7 @@ class Vela3D3Model(Decision3Model):
         """Give the loaded base model the package's gates and span questions (``Vela3D3Family.load``)."""
         self.gates = gates
         self.spans = spans
+        self._plan_cache_tls = threading.local()
 
     def plan(
         self, state: Any, questions: dict[str, Any], scan: int | None = None
@@ -205,16 +207,28 @@ class Vela3D3Model(Decision3Model):
         if not isinstance(questions, dict):
             return super().plan(state, questions, scan)
         asked, rest = split_spans(questions)
-        plan = self._decisions(state, rest, scan) if rest else None
-        return with_spans(plan, asked, list(questions), self._span_planner(state))
-
-    def _span_planner(self, state: Any) -> Callable[[str, dict[str, Any]], SpanItem]:
-        """Plans one span question over ``state`` with the base's length check."""
         cache: dict[Any, Any] = {}
+        tls = getattr(self, "_plan_cache_tls", None)
+        if tls is not None:
+            tls.cache = cache
+        try:
+            plan = self._decisions(state, rest, scan) if rest else None
+            return with_spans(
+                plan, asked, list(questions), self._span_planner(state, cache)
+            )
+        finally:
+            if tls is not None:
+                tls.cache = None
+
+    def _span_planner(
+        self, state: Any, cache: dict[Any, Any] | None = None
+    ) -> Callable[[str, dict[str, Any]], SpanItem]:
+        """Plans one span question over ``state`` with the base's length check."""
+        shared_cache: dict[Any, Any] = {} if cache is None else cache
 
         def plan_span(question_id: str, question: dict[str, Any]) -> SpanItem:
             return self.spans.plan(
-                question_id, question, state, self.length_error, cache=cache
+                question_id, question, state, self.length_error, cache=shared_cache
             )
 
         return plan_span
@@ -597,7 +611,7 @@ class GatedDecisions(Vela3D3Model):
         output = self.engine_model.forward(
             ForwardBatch(
                 input_ids=torch.tensor([flat_ids], dtype=torch.long),
-                attention_mask=torch.ones((1, total_tokens), dtype=torch.long),
+                attention_mask=torch.empty((1, 0), dtype=torch.long),
                 gather=gather_t,
                 query=query_t,
                 lengths=lengths,
