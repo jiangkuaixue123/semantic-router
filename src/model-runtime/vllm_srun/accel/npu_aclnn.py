@@ -29,10 +29,12 @@ MEASURED = frozenset({"ascend910b2"})
 
 _CACHE: dict[str, Any] = {}
 _SEQ_LEN_CACHE: dict[tuple[str, int | None, int, int], torch.Tensor] = {}
+_ZERO_STATE_CACHE: dict[tuple[str, int | None, int, int, int], torch.Tensor] = {}
 _BLOCK_CACHE: dict[
     tuple[int, str, int | None], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 ] = {}
 _MAX_SEQ_LEN_CACHE = 256
+_MIN_ZERO_STATE_SLOTS = 16
 _MIN_BLOCK_CHUNK = 2
 _PROBE = (1, 64, 32, 16, 128)
 
@@ -68,6 +70,24 @@ def _uniform_seq_lengths(
         cached = torch.full((batch_size,), seq_len, dtype=torch.int32, device=device)
         _SEQ_LEN_CACHE[key] = cached
     return cached
+
+
+def _zero_initial_state(
+    num_seqs: int, v_heads: int, v_dim: int, k_dim: int, device: torch.device
+) -> torch.Tensor:
+    """Shared read-only zero BF16 initial state sliced to ``num_seqs``.
+
+    ``torch_npu.npu_chunk_gated_delta_rule`` reads ``initial_state`` without
+    in-place mutation, so reusing a cached zero buffer eliminates per-layer
+    HBM allocations and zero-fills across all 24 GDN layers.
+    """
+    key = (device.type, device.index, v_heads, v_dim, k_dim)
+    buf = _ZERO_STATE_CACHE.get(key)
+    if buf is None or buf.shape[0] < num_seqs:
+        cap = max(num_seqs, _MIN_ZERO_STATE_SLOTS)
+        buf = torch.zeros((cap, v_heads, v_dim, k_dim), dtype=torch.bfloat16, device=device)
+        _ZERO_STATE_CACHE[key] = buf
+    return buf[:num_seqs]
 
 
 def _block_masks(
@@ -302,6 +322,10 @@ def _fallback(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if value.shape[-2] > query.shape[-2]:
+        rep = value.shape[-2] // query.shape[-2]
+        query = query.repeat_interleave(rep, dim=2)
+        key = key.repeat_interleave(rep, dim=2)
     if cu_seqlens is None:
         return chunk_gated_delta_rule_exact(
             query,
@@ -443,11 +467,7 @@ def chunk_gated_delta_rule(
     beta_flat = beta.reshape(-1, v_heads).to(torch.bfloat16).contiguous()
 
     if initial_state is None:
-        state_in = torch.zeros(
-            (num_seqs, v_heads, v_dim, k_dim),
-            dtype=torch.bfloat16,
-            device=query.device,
-        )
+        state_in = _zero_initial_state(num_seqs, v_heads, v_dim, k_dim, query.device)
     else:
         state_in = initial_state.transpose(-1, -2).to(torch.bfloat16).contiguous()
 
@@ -468,3 +488,8 @@ def chunk_gated_delta_rule(
         else None
     )
     return out, state
+
+
+# ``torch_npu.npu_chunk_gated_delta_rule`` supports native GQA (k_heads < v_heads)
+# bit-identically to pre-repeated Q/K, halving Q/K L2-norm work and removing repeat_interleave.
+setattr(chunk_gated_delta_rule, "supports_gqa", True)

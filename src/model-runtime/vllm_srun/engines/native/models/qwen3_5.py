@@ -89,6 +89,26 @@ class GatedDeltaNet(nn.Module):
         self.in_proj_z = nn.Linear(hidden, self.value_dim, bias=False)
         self.in_proj_b = nn.Linear(hidden, self.num_v_heads, bias=False)
         self.in_proj_a = nn.Linear(hidden, self.num_v_heads, bias=False)
+        self._gdn_const_key: tuple[int, int, int, torch.device] | None = None
+        self._gdn_consts: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    def _precomputed_consts(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Cached ``(-A_log.float().exp(), dt_bias.float(), conv1d.weight.squeeze(1))``."""
+        key = (
+            self.A_log.data_ptr(),
+            self.dt_bias.data_ptr(),
+            self.conv1d.weight.data_ptr(),
+            self.A_log.device,
+        )
+        if self._gdn_consts is None or self._gdn_const_key != key:
+            with torch.no_grad():
+                self._gdn_consts = (
+                    -self.A_log.float().exp(),
+                    self.dt_bias.float(),
+                    self.conv1d.weight.squeeze(1),
+                )
+            self._gdn_const_key = key
+        return self._gdn_consts
 
     def forward(
         self,
@@ -112,9 +132,10 @@ class GatedDeltaNet(nn.Module):
         )
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
+        neg_a_exp, dt_bias_f, conv_w = self._precomputed_consts()
         mixed_qkv = kernels("causal_conv1d")(
             mixed_qkv,
-            self.conv1d.weight.squeeze(1),
+            conv_w,
             self.conv1d.bias,
             activation=self.activation,
         )
@@ -126,11 +147,14 @@ class GatedDeltaNet(nn.Module):
         key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
         value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
         beta = b.sigmoid()
-        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
-        if self.num_v_heads // self.num_k_heads > 1:
+        g = neg_a_exp * F.softplus(a.float() + dt_bias_f)
+        rule = kernels("chunk_gated_delta_rule")
+        if self.num_v_heads // self.num_k_heads > 1 and not getattr(
+            rule, "supports_gqa", False
+        ):
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
-        core, _ = kernels("chunk_gated_delta_rule")(
+        core, _ = rule(
             query,
             key,
             value,

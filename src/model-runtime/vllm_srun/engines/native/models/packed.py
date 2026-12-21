@@ -166,9 +166,10 @@ def packed_gated_delta(
     z = m.in_proj_z(hidden_states).reshape(1, length, -1, m.head_v_dim)
     b = m.in_proj_b(hidden_states)
     a = m.in_proj_a(hidden_states)
+    neg_a_exp, dt_bias_f, conv_w = m._precomputed_consts()
     convolved = kernels("causal_conv1d")(
         m.in_proj_qkv(packed.gapped(hidden_states, window)).transpose(1, 2),
-        m.conv1d.weight.squeeze(1),
+        conv_w,
         m.conv1d.bias,
         activation=m.activation,
     )
@@ -178,13 +179,12 @@ def packed_gated_delta(
     key = key.reshape(1, length, -1, m.head_k_dim)
     value = value.reshape(1, length, -1, m.head_v_dim)
     beta = b.sigmoid()
-    g = -m.A_log.float().exp() * F.softplus(a.float() + m.dt_bias)
-    if m.num_v_heads // m.num_k_heads > 1:
+    g = neg_a_exp * F.softplus(a.float() + dt_bias_f)
+    rule = kernels("chunk_gated_delta_rule")
+    if m.num_v_heads // m.num_k_heads > 1 and not getattr(rule, "supports_gqa", False):
         query = query.repeat_interleave(m.num_v_heads // m.num_k_heads, dim=2)
         key = key.repeat_interleave(m.num_v_heads // m.num_k_heads, dim=2)
-    core = packed_rule(
-        kernels("chunk_gated_delta_rule"), packed, query, key, value, g, beta
-    )
+    core = packed_rule(rule, packed, query, key, value, g, beta)
     core = m.norm(core.reshape(-1, m.head_v_dim), z.reshape(-1, m.head_v_dim))
     out: torch.Tensor = m.out_proj(core.reshape(1, length, -1))
     return out
