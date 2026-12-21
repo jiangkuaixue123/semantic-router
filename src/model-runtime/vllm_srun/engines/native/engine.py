@@ -952,16 +952,29 @@ class NativeEngineModel(EngineModel):
             batch.shared_prefix or batch.packed or batch.images is not None
         )
         if adapter is not None:
-            if adapter.per_row is not None:
-                for row_adapter in adapter.per_row:
-                    if row_adapter is not None and row_adapter not in self.gated:
+            if adapter.token_spans is not None:
+                for span_adapter, _, _ in adapter.token_spans:
+                    if span_adapter not in self.gated:
                         raise ValueError(
-                            f"the model has no gated adapter {row_adapter!r}"
+                            f"the model has no gated adapter {span_adapter!r}"
                         )
-            elif adapter.name is not None and adapter.name not in self.gated:
-                raise ValueError(f"the model has no gated adapter {adapter.name!r}")
-            if not padded_text:
-                raise ValueError("an adapter gate runs padded text rows only")
+                if not batch.packed or batch.images is not None or batch.shared_prefix:
+                    raise ValueError(
+                        "token_spans adapter gate runs packed text rows only"
+                    )
+            else:
+                if adapter.per_row is not None:
+                    for row_adapter in adapter.per_row:
+                        if row_adapter is not None and row_adapter not in self.gated:
+                            raise ValueError(
+                                f"the model has no gated adapter {row_adapter!r}"
+                            )
+                elif adapter.name is not None and adapter.name not in self.gated:
+                    raise ValueError(
+                        f"the model has no gated adapter {adapter.name!r}"
+                    )
+                if not padded_text:
+                    raise ValueError("an adapter gate runs padded text rows only")
         if batch.noncausal and not (padded_text and batch.states is None):
             raise ValueError("a noncausal forward runs padded text rows only")
 

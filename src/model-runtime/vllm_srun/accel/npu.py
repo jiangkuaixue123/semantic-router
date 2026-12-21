@@ -95,6 +95,14 @@ class NPUAccelerator(Accelerator):
                         exact=True,
                     )
                 )
+                kernels.register(
+                    Kernel(
+                        "varlen_attention",
+                        npu_aclnn.varlen_attention_npu,
+                        "torch-npu-fa-varlen",
+                        exact=False,
+                    )
+                )
             kernels.register(
                 Kernel(
                     "chunk_gated_delta_rule",

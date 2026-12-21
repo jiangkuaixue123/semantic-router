@@ -52,6 +52,7 @@ class Packed:
         self.max_length = max(lengths)
         ends = list(itertools.accumulate(lengths))
         self.cu_seqlens_cpu = torch.tensor([0, *ends], dtype=torch.long)
+        self._cu_end_list: list[int] = ends
         self.cu_seqlens = self.cu_seqlens_cpu.to(device)
         self.cu_seqlens_int32 = self.cu_seqlens.to(torch.int32)
         self.positions = torch.cat([torch.arange(n) for n in lengths]).to(device)
@@ -167,8 +168,9 @@ def packed_gated_delta(
     b = m.in_proj_b(hidden_states)
     a = m.in_proj_a(hidden_states)
     neg_a_exp, dt_bias_f, conv_w = m._precomputed_consts()
+    mixed_in = m.in_proj_qkv(hidden_states)
     convolved = kernels("causal_conv1d")(
-        m.in_proj_qkv(packed.gapped(hidden_states, window)).transpose(1, 2),
+        packed.gapped(mixed_in, window).transpose(1, 2),
         conv_w,
         m.conv1d.bias,
         activation=m.activation,

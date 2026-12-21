@@ -23,7 +23,12 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .kernels import chunk_gated_delta_rule_ref, l2norm, sdpa_ref
+from .kernels import (
+    chunk_gated_delta_rule_ref,
+    l2norm,
+    sdpa_ref,
+    varlen_attention_ref,
+)
 
 MEASURED = frozenset({"ascend910b2"})
 
@@ -144,6 +149,46 @@ def sdpa_npu(
 
 
 setattr(sdpa_npu, "supports_masked_gqa", True)
+
+
+def varlen_attention_npu(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    packed: Any,
+    *,
+    scale: float,
+    groups: int,
+) -> torch.Tensor:
+    """Native ``torch_npu.npu_fusion_attention`` TND variable-length attention with in-kernel GQA."""
+    module = _torch_npu()
+    if (
+        module is not None
+        and hasattr(module, "npu_fusion_attention")
+        and query.device.type == "npu"
+        and query.dtype == torch.bfloat16
+        and key.dtype == torch.bfloat16
+        and value.dtype == torch.bfloat16
+        and query.shape[-1] == key.shape[-1] == value.shape[-1]
+    ):
+        cu = getattr(packed, "_cu_end_list", None)
+        if cu is None:
+            cu = packed.cu_seqlens_cpu[1:].tolist()
+        out: torch.Tensor = module.npu_fusion_attention(
+            query,
+            key,
+            value,
+            head_num=query.shape[1],
+            input_layout="TND",
+            scale=float(scale),
+            actual_seq_qlen=cu,
+            actual_seq_kvlen=cu,
+            sparse_mode=0,
+        )[0]
+        return out
+    return varlen_attention_ref(
+        query, key, value, packed, scale=scale, groups=groups
+    )
 
 
 def _uniform_seq_lengths(
