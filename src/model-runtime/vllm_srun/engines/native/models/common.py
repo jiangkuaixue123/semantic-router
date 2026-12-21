@@ -213,9 +213,8 @@ def attention(
     sdpa_fn = kernels("sdpa")
     if groups > 1:
         if (
-            (mask is None or getattr(sdpa_fn, "supports_masked_gqa", False))
-            and key.shape[-1] == value.shape[-1] <= SDPA_GQA_MAX_HEAD_DIM
-        ):
+            mask is None or getattr(sdpa_fn, "supports_masked_gqa", False)
+        ) and key.shape[-1] == value.shape[-1] <= SDPA_GQA_MAX_HEAD_DIM:
             enable_gqa = True
         else:
             key = repeat_kv(key, groups)

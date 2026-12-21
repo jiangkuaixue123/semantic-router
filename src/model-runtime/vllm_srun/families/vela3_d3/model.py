@@ -43,8 +43,9 @@ from ..decision3.family import COST_SMOOTHING, Decision3Model, Item, passes
 from ..decision3.state_once import StateOnceModel
 from ..vela3_shared import invalid
 from .gates import Gates
-from .span_read import SpanItem, combine as combine_spans
+from .span_read import SpanItem
 from .span_read import answer as span_answer
+from .span_read import combine as combine_spans
 from .spans import Spans, is_span
 
 
@@ -349,7 +350,9 @@ class Vela3D3Model(Decision3Model):
                 ],
             )
         span_items = [
-            item for item in (items[i] for i in part.spans) if isinstance(item, SpanItem)
+            item
+            for item in (items[i] for i in part.spans)
+            if isinstance(item, SpanItem)
         ]
         if span_items:
             put(part.spans, self.spans.answer_batch(span_items))
@@ -423,7 +426,9 @@ class GatedDecisions(Vela3D3Model):
         ):
             return super().run_approximate(items)
         span_items = [
-            item for item in (items[i] for i in part.spans) if isinstance(item, SpanItem)
+            item
+            for item in (items[i] for i in part.spans)
+            if isinstance(item, SpanItem)
         ]
         if len(span_items) != len(part.spans):
             return super().run_approximate(items)
@@ -441,7 +446,10 @@ class GatedDecisions(Vela3D3Model):
 
         n_dec = len(dec_items)
         total_rows = n_dec + len(entries)
-        if total_rows >= 2 and getattr(self.engine_model, "supports_packed", False):
+        min_packed_rows = 2
+        if total_rows >= min_packed_rows and getattr(
+            self.engine_model, "supports_packed", False
+        ):
             lengths_check = [len(it.ids) for it in dec_items] + [
                 len(e[1].ids) for e in entries
             ]
@@ -455,9 +463,7 @@ class GatedDecisions(Vela3D3Model):
         if not dec_items or not entries:
             return super().run_approximate(items)
 
-        lengths = [len(it.ids) for it in dec_items] + [
-            len(e[1].ids) for e in entries
-        ]
+        lengths = [len(it.ids) for it in dec_items] + [len(e[1].ids) for e in entries]
         width = max(lengths)
         sum_tokens = sum(lengths)
         padded_tokens = width * total_rows
@@ -468,10 +474,8 @@ class GatedDecisions(Vela3D3Model):
         ):
             return super().run_approximate(items)
 
-        max_pos = max(1, max(len(e[4]) for e in entries))
-        input_ids = torch.full(
-            (total_rows, width), self.pad_id, dtype=torch.long
-        )
+        max_pos = max(1, *(len(e[4]) for e in entries))
+        input_ids = torch.full((total_rows, width), self.pad_id, dtype=torch.long)
         attention_mask = torch.zeros((total_rows, width), dtype=torch.long)
         gather = torch.zeros((total_rows, max_pos), dtype=torch.long)
         query = torch.empty((total_rows,), dtype=torch.long)
@@ -541,10 +545,10 @@ class GatedDecisions(Vela3D3Model):
             )
 
         values: list[Any] = [None] * len(items)
-        for index, val in zip(part.base, dec_probs, strict=True):
-            values[index] = val
-        for index, val in zip(part.spans, span_results, strict=True):
-            values[index] = val
+        for index, dec_val in zip(part.base, dec_probs, strict=True):
+            values[index] = dec_val
+        for index, span_val in zip(part.spans, span_results, strict=True):
+            values[index] = span_val
         return values
 
     def _run_packed_unified(
@@ -573,7 +577,7 @@ class GatedDecisions(Vela3D3Model):
         raw_spans: list[tuple[str, int, int]] = []
 
         tok_offset = 0
-        for adapter_name, seq_ids, is_span_row, local_idx, positions in rows_meta:
+        for adapter_name, seq_ids, is_span_row, local_idx, row_positions in rows_meta:
             seq_len = len(seq_ids)
             flat_ids.extend(seq_ids)
             lengths.append(seq_len)
@@ -583,13 +587,17 @@ class GatedDecisions(Vela3D3Model):
                     and raw_spans[-1][0] == adapter_name
                     and raw_spans[-1][2] == tok_offset
                 ):
-                    raw_spans[-1] = (adapter_name, raw_spans[-1][1], tok_offset + seq_len)
+                    raw_spans[-1] = (
+                        adapter_name,
+                        raw_spans[-1][1],
+                        tok_offset + seq_len,
+                    )
                 else:
                     raw_spans.append((adapter_name, tok_offset, tok_offset + seq_len))
             if is_span_row:
-                assert positions is not None
+                assert row_positions is not None
                 g_start = len(span_gather)
-                span_gather.extend(tok_offset + p for p in positions)
+                span_gather.extend(tok_offset + p for p in row_positions)
                 span_slices[local_idx] = (g_start, len(span_gather))
             else:
                 dec_query[local_idx] = tok_offset + seq_len - 1

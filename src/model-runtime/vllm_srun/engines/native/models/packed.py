@@ -54,7 +54,9 @@ class Packed:
         self.cu_seqlens_cpu = torch.tensor([0, *ends], dtype=torch.long)
         self._cu_end_list: list[int] = ends
         self.cu_seqlens = self.cu_seqlens_cpu.to(device)
-        self.actual_seq_lengths = torch.tensor(lengths, dtype=torch.int32, device=device)
+        self.actual_seq_lengths = torch.tensor(
+            lengths, dtype=torch.int32, device=device
+        )
         self._cu_seqlens_int32: torch.Tensor | None = None
         self._last: torch.Tensor | None = None
         self.positions = torch.tensor(
@@ -80,9 +82,7 @@ class Packed:
             )
         return self._last
 
-    def boundary_indices(
-        self, window: int
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    def boundary_indices(self, window: int) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Row-start boundary indices ``([rows - 1, window - 1], [(rows - 1) * (window - 1)])`` for packed conv1d."""
         if window in self._boundaries:
             return self._boundaries[window]

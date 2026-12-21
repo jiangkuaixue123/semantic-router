@@ -517,7 +517,9 @@ class Qwen3_5Rotary(nn.Module):
                 cap = max(cap, self._text_cos.shape[0] * 2)
             pos = torch.arange(cap, device=device, dtype=torch.float32)
             with torch.autocast(device_type=device.type, enabled=False):
-                freqs = torch.outer(pos, self.inv_freq.to(device=device, dtype=torch.float32))
+                freqs = torch.outer(
+                    pos, self.inv_freq.to(device=device, dtype=torch.float32)
+                )
                 cos = torch.cat((freqs.cos(), freqs.cos()), dim=-1).to(dtype=dtype)
                 sin = torch.cat((freqs.sin(), freqs.sin()), dim=-1).to(dtype=dtype)
             self._text_cos = cos.contiguous()

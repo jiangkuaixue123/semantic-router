@@ -148,7 +148,7 @@ def sdpa_npu(
     )
 
 
-setattr(sdpa_npu, "supports_masked_gqa", True)
+sdpa_npu.supports_masked_gqa = True  # type: ignore[attr-defined]
 
 
 def varlen_attention_npu(
@@ -186,9 +186,7 @@ def varlen_attention_npu(
             sparse_mode=0,
         )[0]
         return out
-    return varlen_attention_ref(
-        query, key, value, packed, scale=scale, groups=groups
-    )
+    return varlen_attention_ref(query, key, value, packed, scale=scale, groups=groups)
 
 
 def _uniform_seq_lengths(
@@ -217,7 +215,9 @@ def _zero_initial_state(
     buf = _ZERO_STATE_CACHE.get(key)
     if buf is None or buf.shape[0] < num_seqs:
         cap = max(num_seqs, _MIN_ZERO_STATE_SLOTS)
-        buf = torch.zeros((cap, v_heads, v_dim, k_dim), dtype=torch.bfloat16, device=device)
+        buf = torch.zeros(
+            (cap, v_heads, v_dim, k_dim), dtype=torch.bfloat16, device=device
+        )
         _ZERO_STATE_CACHE[key] = buf
     return buf[:num_seqs]
 
@@ -409,7 +409,7 @@ def _probe(device: int | None) -> str | None:
         return "no torch_npu.npu_chunk_gated_delta_rule"
     npu = getattr(torch, "npu", None)
     is_available = getattr(npu, "is_available", None)
-    if is_available is None or not is_available():
+    if npu is None or is_available is None or not is_available():
         return None
     batch, time, heads, key_heads, dim = _PROBE
     target = torch.device("npu", device or 0)
@@ -653,5 +653,5 @@ def chunk_gated_delta_rule(
 
 # ``torch_npu.npu_chunk_gated_delta_rule`` supports native GQA (k_heads < v_heads)
 # bit-identically to pre-repeated Q/K, halving Q/K L2-norm work and removing repeat_interleave.
-setattr(chunk_gated_delta_rule, "supports_gqa", True)
-setattr(chunk_gated_delta_rule, "accepts_actual_seq_lengths", True)
+chunk_gated_delta_rule.supports_gqa = True  # type: ignore[attr-defined]
+chunk_gated_delta_rule.accepts_actual_seq_lengths = True  # type: ignore[attr-defined]

@@ -182,6 +182,9 @@ class Gate(threading.local):
         return groups
 
 
+_RANK_3D = 3
+
+
 class GatedLinear(nn.Module):
     """A Linear with gated LoRA adapters (``GatedAdapterSpec``)."""
 
@@ -208,7 +211,7 @@ class GatedLinear(nn.Module):
         y: torch.Tensor = self.base(x)
         spans = self.gate.token_spans
         if spans is not None:
-            if x.ndim == 3 and x.shape[0] == 1:
+            if x.ndim == _RANK_3D and x.shape[0] == 1:
                 y_2d = y[0]
                 for name, start, end in spans:
                     prepared = self._prepared.get(name)

@@ -804,9 +804,7 @@ class Decision3Model(DecisionModel[Item, list[float] | None]):
             state_read, encodings = None, []
         head_ids: list[int] | None = None
         if state_read is not None:
-            plan_cache = getattr(
-                getattr(self, "_plan_cache_tls", None), "cache", None
-            )
+            plan_cache = getattr(getattr(self, "_plan_cache_tls", None), "cache", None)
             if (
                 plan_cache is not None
                 and not header

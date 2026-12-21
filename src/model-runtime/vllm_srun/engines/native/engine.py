@@ -970,9 +970,7 @@ class NativeEngineModel(EngineModel):
                                 f"the model has no gated adapter {row_adapter!r}"
                             )
                 elif adapter.name is not None and adapter.name not in self.gated:
-                    raise ValueError(
-                        f"the model has no gated adapter {adapter.name!r}"
-                    )
+                    raise ValueError(f"the model has no gated adapter {adapter.name!r}")
                 if not padded_text:
                     raise ValueError("an adapter gate runs padded text rows only")
         if batch.noncausal and not (padded_text and batch.states is None):

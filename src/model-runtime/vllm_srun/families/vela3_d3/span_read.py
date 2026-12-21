@@ -132,9 +132,7 @@ class SpanReader:
             lengths = [len(entries[idx][1].ids) for idx in group]
             width = max(lengths)
             max_pos = max(len(entries[idx][4]) for idx in group)
-            input_ids = torch.full(
-                (batch_size, width), self.pad_id, dtype=torch.long
-            )
+            input_ids = torch.full((batch_size, width), self.pad_id, dtype=torch.long)
             attention_mask = torch.zeros((batch_size, width), dtype=torch.long)
             gather = torch.zeros((batch_size, max_pos), dtype=torch.long)
             query = torch.empty((batch_size,), dtype=torch.long)
