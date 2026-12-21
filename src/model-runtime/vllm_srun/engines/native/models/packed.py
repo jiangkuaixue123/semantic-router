@@ -54,12 +54,31 @@ class Packed:
         self.cu_seqlens_cpu = torch.tensor([0, *ends], dtype=torch.long)
         self._cu_end_list: list[int] = ends
         self.cu_seqlens = self.cu_seqlens_cpu.to(device)
-        self.cu_seqlens_int32 = self.cu_seqlens.to(torch.int32)
-        self.positions = torch.cat([torch.arange(n) for n in lengths]).to(device)
-        self.last = torch.tensor([end - 1 for end in ends], dtype=torch.long).to(device)
+        self.actual_seq_lengths = torch.tensor(lengths, dtype=torch.int32, device=device)
+        self._cu_seqlens_int32: torch.Tensor | None = None
+        self._last: torch.Tensor | None = None
+        self.positions = torch.tensor(
+            [pos for n in lengths for pos in range(n)], dtype=torch.long, device=device
+        )
         self.device = device
         self._gaps: dict[int, torch.Tensor] = {}
         self._boundaries: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
+
+    @property
+    def cu_seqlens_int32(self) -> torch.Tensor:
+        if self._cu_seqlens_int32 is None:
+            self._cu_seqlens_int32 = self.cu_seqlens.to(torch.int32)
+        return self._cu_seqlens_int32
+
+    @property
+    def last(self) -> torch.Tensor:
+        if self._last is None:
+            self._last = torch.tensor(
+                [end - 1 for end in self._cu_end_list],
+                dtype=torch.long,
+                device=self.device,
+            )
+        return self._last
 
     def boundary_indices(
         self, window: int
@@ -159,9 +178,14 @@ def packed_rule(
 ) -> torch.Tensor:
     """The chunked gated delta rule over every packed row from a zero state ([1, T, ...] inputs)."""
     if varlen(rule):
+        extra = (
+            {"actual_seq_lengths": packed.actual_seq_lengths}
+            if getattr(rule, "accepts_actual_seq_lengths", False)
+            else {}
+        )
         out, _ = rule(
             q, k, v, g=g, beta=beta, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=True,
-            cu_seqlens=packed.cu_seqlens, cu_seqlens_cpu=packed.cu_seqlens_cpu,
+            cu_seqlens=packed.cu_seqlens, cu_seqlens_cpu=packed.cu_seqlens_cpu, **extra,
         )  # fmt: skip
         return out
     outputs = []

@@ -522,6 +522,7 @@ def chunk_gated_delta_rule(
     use_qk_l2norm_in_kernel: bool = False,
     cu_seqlens: torch.Tensor | None = None,
     cu_seqlens_cpu: torch.Tensor | None = None,
+    actual_seq_lengths: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Native ``torch_npu.npu_chunk_gated_delta_rule`` wrapper for ``[B, T, H, D]`` and packed varlen inputs."""
     module = _torch_npu()
@@ -564,27 +565,31 @@ def chunk_gated_delta_rule(
                 cu_seqlens,
                 cu_seqlens_cpu,
             )
-        if cu_seqlens_cpu is not None and bool(
-            (cu_seqlens_cpu[1:] <= cu_seqlens_cpu[:-1]).any()
-        ):
-            return _fallback(
-                query,
-                key,
-                value,
-                g,
-                beta,
-                initial_state,
-                output_final_state,
-                use_qk_l2norm_in_kernel,
-                cu_seqlens,
-                cu_seqlens_cpu,
+        if actual_seq_lengths is not None:
+            seq_lengths = actual_seq_lengths
+            num_seqs = int(seq_lengths.numel())
+        else:
+            if cu_seqlens_cpu is not None and bool(
+                (cu_seqlens_cpu[1:] <= cu_seqlens_cpu[:-1]).any()
+            ):
+                return _fallback(
+                    query,
+                    key,
+                    value,
+                    g,
+                    beta,
+                    initial_state,
+                    output_final_state,
+                    use_qk_l2norm_in_kernel,
+                    cu_seqlens,
+                    cu_seqlens_cpu,
+                )
+            seq_lengths = (
+                (cu_seqlens[1:] - cu_seqlens[:-1]).to(dtype=torch.int32).contiguous()
             )
-        actual_seq_lengths = (
-            (cu_seqlens[1:] - cu_seqlens[:-1]).to(dtype=torch.int32).contiguous()
-        )
-        num_seqs = int(actual_seq_lengths.numel())
+            num_seqs = int(seq_lengths.numel())
     else:
-        actual_seq_lengths = _uniform_seq_lengths(batch_size, seq_len, query.device)
+        seq_lengths = _uniform_seq_lengths(batch_size, seq_len, query.device)
         num_seqs = batch_size
 
     q_flat = query.reshape(-1, k_heads, k_dim)
@@ -609,7 +614,7 @@ def chunk_gated_delta_rule(
         v_flat,
         beta=beta_flat,
         initial_state=state_in,
-        actual_seq_lengths=actual_seq_lengths,
+        actual_seq_lengths=seq_lengths,
         scale=float(k_dim**-0.5),
         g=g_flat,
     )
@@ -625,3 +630,4 @@ def chunk_gated_delta_rule(
 # ``torch_npu.npu_chunk_gated_delta_rule`` supports native GQA (k_heads < v_heads)
 # bit-identically to pre-repeated Q/K, halving Q/K L2-norm work and removing repeat_interleave.
 setattr(chunk_gated_delta_rule, "supports_gqa", True)
+setattr(chunk_gated_delta_rule, "accepts_actual_seq_lengths", True)

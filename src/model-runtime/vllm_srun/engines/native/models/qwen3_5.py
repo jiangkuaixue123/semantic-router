@@ -469,6 +469,53 @@ class Qwen3_5Rotary(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.mrope_section = rope.get("mrope_section", [11, 11, 10])
+        self._text_cache_key: tuple[torch.device, torch.dtype] | None = None
+        self._text_cos: torch.Tensor | None = None
+        self._text_sin: torch.Tensor | None = None
+
+    @torch.no_grad()
+    def _text_table(
+        self, min_len: int, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Cached ``[max_len, rot_dim]`` cos/sin table for standard text positions ``0..max_len-1``."""
+        key = (device, dtype)
+        if (
+            self._text_cos is None
+            or self._text_sin is None
+            or self._text_cache_key != key
+            or self._text_cos.shape[0] < min_len
+        ):
+            cap = max(min_len, 4096)
+            if self._text_cos is not None and self._text_cache_key == key:
+                cap = max(cap, self._text_cos.shape[0] * 2)
+            pos = torch.arange(cap, device=device, dtype=torch.float32)
+            with torch.autocast(device_type=device.type, enabled=False):
+                freqs = torch.outer(pos, self.inv_freq.to(device=device, dtype=torch.float32))
+                cos = torch.cat((freqs.cos(), freqs.cos()), dim=-1).to(dtype=dtype)
+                sin = torch.cat((freqs.sin(), freqs.sin()), dim=-1).to(dtype=dtype)
+            self._text_cos = cos.contiguous()
+            self._text_sin = sin.contiguous()
+            self._text_cache_key = key
+        return self._text_cos, self._text_sin
+
+    @torch.no_grad()
+    def forward_range(
+        self, x: torch.Tensor, batch: int, length: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rotary tables for uniform text positions ``0..length-1`` across ``batch`` rows."""
+        cos_tab, sin_tab = self._text_table(length, x.device, x.dtype)
+        return (
+            cos_tab[:length][None].expand(batch, -1, -1),
+            sin_tab[:length][None].expand(batch, -1, -1),
+        )
+
+    @torch.no_grad()
+    def forward_1d(
+        self, x: torch.Tensor, positions: torch.Tensor, max_length: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rotary tables for packed 1D text positions ``[T]`` in ``[0, max_length)``."""
+        cos_tab, sin_tab = self._text_table(max_length, x.device, x.dtype)
+        return cos_tab[positions][None], sin_tab[positions][None]
 
     @torch.no_grad()
     def forward(
@@ -688,11 +735,6 @@ class Qwen3_5Backbone(nn.Module):
         from ``attention_mask``, which read the mask back to the host."""
         hidden_states = self.embed_tokens(input_ids)
         batch, length = hidden_states.shape[:2]
-        position_ids = (
-            torch.arange(length, device=hidden_states.device)
-            .view(1, 1, -1)
-            .expand(4, batch, -1)
-        )
         if masks is not None:
             full_mask = masks["full"]
             linear_mask = cast(torch.Tensor | None, masks["linear"])
@@ -704,9 +746,26 @@ class Qwen3_5Backbone(nn.Module):
         else:
             full_mask = causal_mask(attention_mask, length)
             linear_mask = recurrent_mask(attention_mask, length)
-        return self.forward_embeds(
-            hidden_states, position_ids[1:], full_mask, linear_mask
-        )
+        rotary = self.rotary_emb.forward_range(hidden_states, batch, length)
+        return self._forward_with_rotary(hidden_states, rotary, full_mask, linear_mask)
+
+    def _forward_with_rotary(
+        self,
+        hidden_states: torch.Tensor,
+        rotary: tuple[torch.Tensor, torch.Tensor],
+        full_mask: torch.Tensor | Tree | Packed | AllKeys | None,
+        linear_mask: torch.Tensor | Tree | Packed | None,
+    ) -> torch.Tensor:
+        assert self.kernels is not None, "bind kernels before running the backbone"
+        for index, layer in enumerate(self.layers):
+            hidden_states, rotary, full_mask, linear_mask = self._stage(
+                index, (hidden_states, rotary, full_mask, linear_mask)
+            )
+            hidden_states = layer(
+                hidden_states, rotary, full_mask, linear_mask, self.kernels
+            )
+        normed: torch.Tensor = self.norm(hidden_states)
+        return self._home(normed)
 
     def forward_embeds(
         self,
@@ -718,15 +777,7 @@ class Qwen3_5Backbone(nn.Module):
         """Every layer and the final norm over input embeddings, with rotary positions ``[3, B, L]``."""
         assert self.kernels is not None, "bind kernels before running the backbone"
         rotary = self.rotary_emb(hidden_states, rope_positions)
-        for index, layer in enumerate(self.layers):
-            hidden_states, rotary, full_mask, linear_mask = self._stage(
-                index, (hidden_states, rotary, full_mask, linear_mask)
-            )
-            hidden_states = layer(
-                hidden_states, rotary, full_mask, linear_mask, self.kernels
-            )
-        normed: torch.Tensor = self.norm(hidden_states)
-        return self._home(normed)
+        return self._forward_with_rotary(hidden_states, rotary, full_mask, linear_mask)
 
     def embed(
         self,
@@ -828,8 +879,8 @@ class Qwen3_5Backbone(nn.Module):
     def forward_packed(self, input_ids: torch.Tensor, packed: Packed) -> torch.Tensor:
         """Packed text rows (``[1, T]`` ids, ``packed.py``) through every layer; ``[1, T, hidden]``."""
         embeds = self.embed_tokens(input_ids)
-        positions = packed.positions[None, None].expand(3, 1, -1)
-        return self.forward_embeds(embeds, positions, packed, packed)
+        rotary = self.rotary_emb.forward_1d(embeds, packed.positions, packed.max_length)
+        return self._forward_with_rotary(embeds, rotary, packed, packed)
 
     def forward_images_packed(
         self,
