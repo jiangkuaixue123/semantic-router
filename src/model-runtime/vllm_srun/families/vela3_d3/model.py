@@ -210,9 +210,12 @@ class Vela3D3Model(Decision3Model):
 
     def _span_planner(self, state: Any) -> Callable[[str, dict[str, Any]], SpanItem]:
         """Plans one span question over ``state`` with the base's length check."""
+        cache: dict[Any, Any] = {}
 
         def plan_span(question_id: str, question: dict[str, Any]) -> SpanItem:
-            return self.spans.plan(question_id, question, state, self.length_error)
+            return self.spans.plan(
+                question_id, question, state, self.length_error, cache=cache
+            )
 
         return plan_span
 
