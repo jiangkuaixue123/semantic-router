@@ -231,8 +231,9 @@ def test_a_pass_without_router_rows_is_one_plain_forward(runtimes, monkeypatch) 
         model.plan("state", {"a": NOUL, "attack": NOUL, "domain": CHOICE}).items
     )
     model.run(mixed)
-    assert [gate.name for gate in seen] == ["decision", "decision_df"]
-    assert seen[0].rows == (False, True, False)
+    assert len(seen) == 1
+    assert seen[0] is not None
+    assert seen[0].per_row == (None, "decision", "decision_df")
 
 
 def test_rows_with_an_adapter_never_pack(runtimes, monkeypatch) -> None:

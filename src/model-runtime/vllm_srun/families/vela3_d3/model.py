@@ -286,7 +286,11 @@ class Vela3D3Model(Decision3Model):
             batches += [[part.base[j] for j in batch] for batch in local]
         for _, rows in part.replays:
             batches += [[rows[j] for j in batch] for batch in passes(len(rows))]
-        return batches + [[i] for i in part.spans]
+        if part.spans:
+            batches += [
+                [part.spans[j] for j in batch] for batch in passes(len(part.spans))
+            ]
+        return batches
 
     def run(self, items: list[Item]) -> list[list[float] | None]:
         return self._run_partition(items, super().run)
@@ -317,15 +321,11 @@ class Vela3D3Model(Decision3Model):
                     for value in self._replay([group[j] for j in chunk], adapter)
                 ],
             )
-        span_items = [items[i] for i in part.spans]
-        put(
-            part.spans,
-            [
-                self.spans.answer(item)
-                for item in span_items
-                if isinstance(item, SpanItem)
-            ],
-        )
+        span_items = [
+            item for item in (items[i] for i in part.spans) if isinstance(item, SpanItem)
+        ]
+        if span_items:
+            put(part.spans, self.spans.answer_batch(span_items))
         return values
 
     def _replay(self, items: list[Item], adapter: str) -> list[list[float] | None]:
@@ -383,22 +383,15 @@ class GatedDecisions(Vela3D3Model):
             )
         if images is not None or packed:
             raise RuntimeError("rows with a gated adapter run text-only and unpacked")
-        out: list[list[float] | None] | None = None
-        for name in order:
-            rows = tuple(adapter == name for adapter in adapters)
-            probabilities = super()._readout(
-                items, ids, mask, last, None, states, adapter=AdapterGate(name, rows)
-            )
-            out = (
-                probabilities
-                if out is None
-                else [
-                    new if mine else old
-                    for new, old, mine in zip(probabilities, out, rows, strict=True)
-                ]
-            )
-        assert out is not None
-        return out
+        return super()._readout(
+            items,
+            ids,
+            mask,
+            last,
+            None,
+            states,
+            adapter=AdapterGate(per_row=tuple(adapters)),
+        )
 
 
 # Question types d3-turbo answers alone (``system_one`` of the released runtime): a request with one runs adapters off.

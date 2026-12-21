@@ -352,11 +352,11 @@ def test_each_route_runs_its_adapter_under_the_noncausal_mask(
     plan = model.plan(STATE, questions)
     assert [item.route for item in plan.items] == ["span", "ner", "relation"]
     model.run(list(plan.items))
-    assert [(gate.name, flag) for gate, flag in seen] == [
-        ("span", True),
-        ("ner", True),
-        ("relation", True),
-    ]
+    assert len(seen) == 1
+    gate, flag = seen[0]
+    assert flag is True
+    assert gate is not None
+    assert sorted(gate.per_row or ()) == ["ner", "relation", "span"]
 
 
 def test_the_head_reads_word_first_tokens_and_option_line_means(model) -> None:
