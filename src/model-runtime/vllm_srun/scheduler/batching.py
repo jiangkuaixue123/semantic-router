@@ -403,6 +403,9 @@ class Batcher:
         self.model = model
         if self.shared is not None:
             self.shared.bind(model)
+        bind_batcher = getattr(model, "bind_batcher", None)
+        if callable(bind_batcher):
+            bind_batcher(self)
 
     @property
     def coalesces(self) -> bool:

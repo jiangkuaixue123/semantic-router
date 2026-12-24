@@ -316,3 +316,243 @@ def test_adapter_gate_rejects_both_name_and_per_row(runtimes) -> None:
                 adapter=AdapterGate(name="decision", per_row=("decision",)),
             )
         )
+
+
+def test_unified_decision_and_span_forward_matches_separate_passes(
+    runtimes, monkeypatch
+) -> None:
+    from vllm_srun.families.vela3_d3.model import Vela3D3Model
+
+    model = runtimes[0].lookup(None).model
+    state = (
+        "Hi, I am Maria Gonzalez (maria@example.com). "
+        "Adults can take up to 4 grams of paracetamol daily."
+    )
+    questions = {
+        "reasoning": NOUL,
+        "attack": NOUL,
+        "domain": CHOICE,
+        "pii": {"type": "span", "criteria": ["EMAIL", "PERSON"], "threshold": 0.0},
+        "ner": {"type": "span", "criteria": {"drug": "a medicine"}, "threshold": 0.0},
+        "rel": {
+            "type": "span",
+            "criteria": ["dose"],
+            "instructions": "Which spans are the dose of the drug?",
+            "threshold": 0.0,
+        },
+    }
+    items = list(model.plan(state, questions).items)
+    separate = Vela3D3Model.run_approximate(model, items)
+
+    seen: list[ForwardBatch] = []
+    forward = model.engine_model.forward
+
+    def spy(batch: ForwardBatch):
+        seen.append(batch)
+        return forward(batch)
+
+    monkeypatch.setattr(model.engine_model, "forward", spy)
+    monkeypatch.setattr(model.spans.reader, "_allows_batching", lambda: True)
+
+    unified = model.run_approximate(items)
+    assert len(seen) == 1
+    assert seen[0].noncausal is True
+    assert seen[0].adapter == AdapterGate(
+        per_row=(None, "decision", "decision_df", "span", "ner", "relation")
+    )
+    # Decision rows preserve Decision3Model._padded left-alignment inside [0..dec_width).
+    dec_width = max(len(items[row].ids) for row in range(3))
+    for row in range(3):
+        length = len(items[row].ids)
+        start = dec_width - length
+        assert seen[0].query[row].item() == dec_width - 1
+        assert seen[0].attention_mask[row, start:dec_width].tolist() == [1] * length
+        if start > 0:
+            assert seen[0].attention_mask[row, :start].tolist() == [0] * start
+        assert torch.allclose(
+            torch.tensor(unified[row]), torch.tensor(separate[row]), atol=1e-5
+        )
+    for row in (3, 4, 5):
+        assert unified[row]["threshold"] == separate[row]["threshold"]
+        assert [(s["label"], s["start"], s["end"]) for s in unified[row]["spans"]] == [
+            (s["label"], s["start"], s["end"]) for s in separate[row]["spans"]
+        ]
+        for got_span, want_span in zip(
+            unified[row]["spans"], separate[row]["spans"], strict=True
+        ):
+            assert got_span["probability"] == pytest.approx(
+                want_span["probability"], abs=1e-5
+            )
+        assert unified[row]["noul"] == pytest.approx(separate[row]["noul"], abs=1e-5)
+
+    # Exact path stays separate even when unified approximate forwards are allowed.
+    seen.clear()
+    model.run(items)
+    assert len(seen) >= 2
+
+
+def test_unified_decision_and_span_respects_cpu_batch_invariant_and_pad_bounds(
+    runtimes, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from vllm_srun.families.vela3_d3.model import Vela3D3Model
+
+    model = runtimes[0].lookup(None).model
+    state = "Adults can take up to 4 grams of paracetamol daily."
+    questions = {
+        "attack": NOUL,
+        "pii": {"type": "span", "criteria": ["EMAIL", "PERSON"]},
+    }
+    items = list(model.plan(state, questions).items)
+
+    # CPU stays on separate passes by default.
+    assert not model._allows_unified_forward()
+    seen: list[ForwardBatch] = []
+    forward = model.engine_model.forward
+
+    def spy(batch: ForwardBatch):
+        seen.append(batch)
+        return forward(batch)
+
+    monkeypatch.setattr(model.engine_model, "forward", spy)
+    model.run_approximate(items)
+    assert len(seen) == 2
+
+    # batch_invariant disables unification even on an accelerator.
+    monkeypatch.setattr(model.engine_model, "device", torch.device("cuda"))
+    monkeypatch.setattr(
+        model.engine_model, "options", SimpleNamespace(batch_invariant=True)
+    )
+    assert not model._allows_unified_forward()
+
+    # Causal backbones never unify decisions with noncausal spans.
+    monkeypatch.setattr(
+        model.engine_model, "options", SimpleNamespace(batch_invariant=False)
+    )
+    assert model._allows_unified_forward()
+    monkeypatch.setattr(model.engine_model, "noncausal", False)
+    assert not model._allows_unified_forward()
+
+    # Excessive pad ratio falls back to separate passes and preserves exact outputs.
+    monkeypatch.setattr(model.engine_model, "noncausal", True)
+    monkeypatch.setattr(model.engine_model, "device", torch.device("cpu"))
+    monkeypatch.setattr(model.spans.reader, "_allows_batching", lambda: True)
+    long_items = list(
+        model.plan(
+            state,
+            {
+                "attack": NOUL,
+                "verbose": {**NOUL, "instructions": "context " * 180},
+                "pii": {"type": "span", "criteria": ["EMAIL", "PERSON"]},
+            },
+        ).items
+    )
+    expected_fallback = Vela3D3Model.run_approximate(model, long_items)
+    seen.clear()
+    fallback = model.run_approximate(long_items)
+    assert len(seen) == 2
+    assert fallback == expected_fallback
+
+
+def test_unified_decision_and_span_honors_scheduler_token_and_row_budgets(
+    runtimes, monkeypatch
+) -> None:
+    from dataclasses import replace
+
+    from vllm_srun.config import EngineArgs
+    from vllm_srun.families.vela3_d3.model import Vela3D3Model
+    from vllm_srun.families.vela3_d3.span_read import SpanItem
+    from vllm_srun.scheduler.batching import Batcher
+
+    model = runtimes[0].lookup(None).model
+    monkeypatch.setattr(model.spans.reader, "_allows_batching", lambda: True)
+    prev_batcher = model._batcher
+
+    seen: list[ForwardBatch] = []
+    forward = model.engine_model.forward
+
+    def spy(batch: ForwardBatch):
+        seen.append(batch)
+        return forward(batch)
+
+    monkeypatch.setattr(model.engine_model, "forward", spy)
+
+    try:
+        # Counterexample 1: packing-capable planner packs unequal decision + span
+        # under a tight max_num_batched_tokens cap; unified padded forward would
+        # exceed the cap and must fall back.
+        state = "Adults can take up to 4 grams of paracetamol daily."
+        items = list(
+            model.plan(
+                state,
+                {
+                    "verbose": {**NOUL, "instructions": "context " * 120},
+                    "pii": {"type": "span", "criteria": ["EMAIL", "PERSON"]},
+                },
+            ).items
+        )
+        max_len = max(len(it.ids) for it in items)
+        tight_cap = sum(len(it.ids) for it in items) + 64
+        assert tight_cap < max_len * len(items)
+
+        batcher = Batcher(EngineArgs(max_num_batched_tokens=tight_cap, max_num_seqs=8))
+        batcher.bind(model)
+        monkeypatch.setattr(model, "packs_merged_rows", True)
+        seen.clear()
+        got = model.run_approximate(items)
+        assert len(seen) == 2
+        assert all(batch.input_ids.numel() <= tight_cap for batch in seen)
+        assert got == Vela3D3Model.run_approximate(model, items)
+
+        # Counterexample 2: multi-window SpanItem expands physical rows past
+        # scheduled len(items) (both when max_num_seqs=2 and when max_num_seqs=8);
+        # must fall back cleanly without adding extra physical rows.
+        from vllm_srun.scheduler.planner import padded as padded_tokens_of
+
+        base_items = list(
+            model.plan(
+                state,
+                {
+                    "attack": NOUL,
+                    "pii": {"type": "span", "criteria": ["EMAIL", "PERSON"]},
+                },
+            ).items
+        )
+        dec_item, span_item = base_items
+        assert isinstance(span_item, SpanItem)
+        multi_window = replace(
+            span_item,
+            windows=(span_item.windows[0], span_item.windows[0]),
+            cost=2 * len(span_item.windows[0].ids),
+        )
+        for max_seqs in (2, 8):
+            row_limited = Batcher(
+                EngineArgs(max_num_batched_tokens=8192, max_num_seqs=max_seqs)
+            )
+            row_limited.bind(model)
+            seen.clear()
+            got_multi = model.run_approximate([dec_item, multi_window])
+            assert len(seen) >= 2
+            assert all(batch.input_ids.shape[0] <= 2 for batch in seen)
+            assert got_multi == Vela3D3Model.run_approximate(
+                model, [dec_item, multi_window]
+            )
+
+        # Post-bind live calibration update (runtime.py mutates
+        # batcher.max_num_batched_tokens in place) and exact 8-token rounding boundary.
+        live_batcher = Batcher(EngineArgs(max_num_batched_tokens=8192, max_num_seqs=8))
+        live_batcher.bind(model)
+        exact_charged = padded_tokens_of(
+            max(len(dec_item.ids), len(span_item.windows[0].ids))
+        ) * len(base_items)
+        live_batcher.max_num_batched_tokens = exact_charged - 1
+        seen.clear()
+        model.run_approximate(base_items)
+        assert len(seen) == 2
+        live_batcher.max_num_batched_tokens = exact_charged
+        seen.clear()
+        model.run_approximate(base_items)
+        assert len(seen) == 1
+    finally:
+        model.bind_batcher(prev_batcher)

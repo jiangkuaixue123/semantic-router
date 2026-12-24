@@ -19,20 +19,34 @@ released runtime does.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
 from typing import Any, ClassVar, NoReturn
 
+import numpy as np
 import torch
 
 from ...errors import QuestionError, question_error
-from ...plugins.base import AdapterGate, Expired, ImageInputs, SurfacePlan
+from ...plugins.base import (
+    AdapterGate,
+    Expired,
+    ForwardBatch,
+    ImageInputs,
+    SurfacePlan,
+)
 from ...plugins.decisions import RequestPlan, ResolvedDecision
-from ..decision3.family import Decision3Model, Item, passes
+from ...scheduler import yielding
+from ...scheduler.planner import padded as padded_tokens_of
+from ..decision3.family import COST_SMOOTHING, Decision3Model, Item, passes
 from ..decision3.state_once import StateOnceModel
 from ..vela3_shared import invalid
 from .gates import Gates
+from .package import Route
 from .span_read import SpanItem
+from .span_read import answer as span_answer
+from .span_read import combine as combine_spans
+from .span_render import Window
 from .spans import Spans, is_span
 
 
@@ -351,12 +365,203 @@ class Vela3D3Model(Decision3Model):
         return finish_spans(super().finish_surface(plan, results), plan, results)
 
 
+# Bounds for unifying decision rows and span windows in one noncausal forward.
+UNIFIED_MAX_ROWS = 32
+UNIFIED_MAX_TOKENS = 8192
+UNIFIED_MAX_PAD_RATIO = 1.65
+
+
 class GatedDecisions(Vela3D3Model):
     """vela3-lite, -mini and -flash: the base's own batches, each gated row routed to its adapter in one pass.
 
     A batch with gated rows runs one backbone forward with ``AdapterGate(per_row=...)``
     so each row receives only its own adapter's LoRA delta, and is never packed.
+    In ``run_approximate``, mixed text decision rows and span windows on an
+    accelerator (when ``batch_invariant`` is off, padding stays compact, and the
+    unified footprint stays within scheduler and calibration budgets) share a
+    single noncausal forward instead of two full passes. Decision rows keep
+    their ``dec_width`` left-alignment (matching ``Decision3Model._padded`` RoPE
+    and Gated DeltaNet offsets) while span windows stay right-padded at ``0..L-1``.
     """
+
+    _batcher: Any = None
+
+    def bind_batcher(self, batcher: Any) -> None:
+        """Record the bound batcher so unified forwards honor its live row and token caps."""
+        self._batcher = batcher
+
+    def _allows_unified_forward(self) -> bool:
+        """Unify mixed decision and span windows on accelerators unless ``batch_invariant`` is set.
+
+        Requires a noncausal backbone so decision rows and span windows share
+        the same full-attention mask. CPU and ``batch_invariant`` stay on
+        separate passes, matching ``SpanReader``.
+        """
+        return (
+            bool(getattr(self.engine_model, "noncausal", False))
+            and self.spans.reader._allows_batching()
+        )
+
+    def _unified_limits(self, scheduled_rows: int) -> tuple[int, int]:
+        """Effective ``(row_cap, token_cap)`` honoring scheduler and calibration budgets."""
+        row_cap = min(UNIFIED_MAX_ROWS, scheduled_rows)
+        token_cap = UNIFIED_MAX_TOKENS
+        batcher = self._batcher
+        if batcher is not None:
+            if batcher.max_num_seqs is not None:
+                row_cap = min(row_cap, int(batcher.max_num_seqs))
+            if batcher.max_num_batched_tokens is not None:
+                token_cap = min(token_cap, int(batcher.max_num_batched_tokens))
+        for limit in (
+            self.forward_token_budget(),
+            self.coalesced_token_budget("text"),
+        ):
+            if limit is not None:
+                token_cap = min(token_cap, limit)
+        return row_cap, token_cap
+
+    def run_approximate(self, items: list[Item]) -> list[list[float] | None]:
+        """Run mixed decision rows and span windows in one noncausal forward when compact and in-budget."""
+        if not self._allows_unified_forward():
+            return super().run_approximate(items)
+        part = partition(items, self.replay_gated)
+        if not part.base or not part.spans or part.replays:
+            return super().run_approximate(items)
+        dec_items = [items[i] for i in part.base]
+        if any(
+            item.media is not None
+            or item.state is not None
+            or item.readouts is not None
+            or item.block_images
+            or not item.ids
+            for item in dec_items
+        ):
+            return super().run_approximate(items)
+        span_items = [
+            item
+            for item in (items[i] for i in part.spans)
+            if isinstance(item, SpanItem)
+        ]
+        if len(span_items) != len(part.spans):
+            return super().run_approximate(items)
+
+        entries: list[tuple[int, Window, Route, list[int], list[int]]] = []
+        for s_idx, s_item in enumerate(span_items):
+            for window in s_item.windows:
+                if not window.word_offsets:
+                    continue
+                if not window.ids:
+                    return super().run_approximate(items)
+                words = list(window.word_tokens)
+                positions = words + [
+                    t for a, b in window.option_ranges for t in range(a, b + 1)
+                ]
+                entries.append((s_idx, window, s_item.route, words, positions))
+        if not entries:
+            return super().run_approximate(items)
+
+        n_dec = len(dec_items)
+        total_rows = n_dec + len(entries)
+        dec_lengths = [len(it.ids) for it in dec_items]
+        span_lengths = [len(e[1].ids) for e in entries]
+        lengths = dec_lengths + span_lengths
+        dec_width = max(dec_lengths)
+        width = max(lengths)
+        sum_tokens = sum(lengths)
+        padded_tokens = width * total_rows
+        charged_tokens = padded_tokens_of(width) * total_rows
+        row_cap, token_cap = self._unified_limits(len(items))
+        if (
+            sum_tokens <= 0
+            or total_rows > row_cap
+            or charged_tokens > token_cap
+            or padded_tokens > UNIFIED_MAX_PAD_RATIO * sum_tokens
+        ):
+            return super().run_approximate(items)
+
+        max_pos = max(1, *(len(e[4]) for e in entries))
+        input_ids = torch.full((total_rows, width), self.pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((total_rows, width), dtype=torch.long)
+        gather = torch.zeros((total_rows, max_pos), dtype=torch.long)
+        query = torch.empty((total_rows,), dtype=torch.long)
+        adapters: list[str | None] = []
+
+        # Preserve Decision3Model._padded left-alignment inside [0..dec_width)
+        # so decision rows keep identical RoPE positions and GDN chunk offsets.
+        for row, item in enumerate(dec_items):
+            length = len(item.ids)
+            start = dec_width - length
+            input_ids[row, start:dec_width] = torch.as_tensor(
+                item.ids, dtype=torch.long
+            )
+            attention_mask[row, start:dec_width] = 1
+            gather[row, 0] = dec_width - 1
+            query[row] = dec_width - 1
+            adapters.append(adapter_of(item))
+
+        # Keep span windows right-padded at [0..length) so 0-based word_tokens
+        # and option_ranges stay exact.
+        for offset, (_, window, route, _, positions) in enumerate(entries):
+            row = n_dec + offset
+            length = len(window.ids)
+            input_ids[row, :length] = torch.as_tensor(window.ids, dtype=torch.long)
+            attention_mask[row, :length] = 1
+            gather[row, : len(positions)] = torch.as_tensor(positions, dtype=torch.long)
+            query[row] = length - 1
+            adapters.append(route)
+
+        gate = (
+            AdapterGate(per_row=tuple(adapters))
+            if any(a is not None for a in adapters)
+            else None
+        )
+        paused = yielding.paused()
+        started = time.perf_counter()
+        output = self.engine_model.forward(
+            ForwardBatch(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                gather=gather,
+                query=query,
+                lengths=lengths,
+                adapter=gate,
+                noncausal=True,
+            )
+        )
+        dec_probs = self._probabilities(dec_items, output.query[:n_dec])
+
+        per_item_windows: list[list[Window]] = [[] for _ in span_items]
+        per_item_scores: list[list[np.ndarray]] = [[] for _ in span_items]
+        reader = self.spans.reader
+        for offset, (s_idx, window, route, words, positions) in enumerate(entries):
+            states = output.gathered[n_dec + offset, : len(positions)]
+            per_item_windows[s_idx].append(window)
+            per_item_scores[s_idx].append(
+                reader._score_window(route, window, words, states)
+            )
+        span_results = [
+            span_answer(
+                s_item,
+                *combine_spans(
+                    per_item_windows[i], per_item_scores[i], len(s_item.names)
+                ),
+            )
+            for i, s_item in enumerate(span_items)
+        ]
+
+        seconds = time.perf_counter() - started - (yielding.paused() - paused)
+        if seconds > 0:
+            sample = seconds / sum_tokens
+            self._token_seconds["text"] += COST_SMOOTHING * (
+                sample - self._token_seconds["text"]
+            )
+
+        values: list[Any] = [None] * len(items)
+        for index, dec_val in zip(part.base, dec_probs, strict=True):
+            values[index] = dec_val
+        for index, span_val in zip(part.spans, span_results, strict=True):
+            values[index] = span_val
+        return values
 
     def _packs(self, items: list[Item]) -> bool:
         if any(adapter_of(item) is not None for item in items):
